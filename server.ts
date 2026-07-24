@@ -1,10 +1,6 @@
 import express from "express";
 import path from "path";
-import { fileURLToPath } from "url";
-import app from "./api/index.js";
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+import app from "./api/index";
 
 async function startServer() {
   const PORT = process.env.PORT || 3000;
