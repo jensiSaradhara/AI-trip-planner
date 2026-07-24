@@ -1,7 +1,6 @@
 import express from "express";
 import path from "path";
 import { fileURLToPath } from "url";
-import { createServer as createViteServer } from "vite";
 import { GoogleGenAI, Type } from "@google/genai";
 import dotenv from "dotenv";
 
@@ -28,11 +27,11 @@ function cleanAndParseJSON(text: string) {
   return JSON.parse(cleaned);
 }
 
-// Helper to get or validate Gemini API client safely
-function getGeminiClient(): GoogleGenAI {
+// Helper to get or validate Gemini API client safely without throwing at setup
+function getGeminiClient(): GoogleGenAI | null {
   const apiKey = process.env.GEMINI_API_KEY?.trim()?.replace(/^["']|["']$/g, '');
   if (!apiKey || apiKey === "MY_GEMINI_API_KEY" || apiKey === "your_api_key_here") {
-    throw new Error("GEMINI_API_KEY is missing or unconfigured. Please configure your Gemini API key in the Settings > Secrets menu.");
+    return null;
   }
   return new GoogleGenAI({ apiKey });
 }
@@ -207,10 +206,11 @@ function formatErrorMessage(err: any): string {
 }
 
 // Helper to call Gemini with retries and model fallbacks for high-demand / 503 / transient errors
-async function generateContentWithRetry(
-  params: Omit<Parameters<ReturnType<typeof getGeminiClient>['models']['generateContent']>[0], 'model'>
-) {
+async function generateContentWithRetry(params: any) {
   const ai = getGeminiClient();
+  if (!ai) {
+    throw new Error("GEMINI_API_KEY is missing or unconfigured.");
+  }
   let lastErr: any = null;
 
   for (const modelName of GEMINI_TEXT_MODELS) {
@@ -245,11 +245,9 @@ async function generateContentWithRetry(
           msg.includes("OVERLOADED");
 
         if (isTransient && attempt < 2) {
-          // Pause 1 second before retrying the same model
-          await new Promise((resolve) => setTimeout(resolve, 1000));
+          await new Promise((resolve) => setTimeout(resolve, 800));
           continue;
         }
-        // Break out to try the next model in fallback list
         break;
       }
     }
@@ -258,46 +256,67 @@ async function generateContentWithRetry(
   throw lastErr || new Error("Gemini AI service is currently experiencing high demand. Please try again.");
 }
 
+// Helper to enforce strict 7-second timeout for serverless environment compatibility
+async function generateContentWithTimeout(params: any, timeoutMs = 7000) {
+  let timer: NodeJS.Timeout;
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error("Gemini API request timed out (7s limit).")), timeoutMs);
+  });
+
+  try {
+    const result = await Promise.race([
+      generateContentWithRetry(params),
+      timeoutPromise
+    ]);
+    return result as any;
+  } finally {
+    clearTimeout(timer!);
+  }
+}
+
 export const app = express();
 
 app.use(express.json());
 
 // Health endpoint
 app.get("/api/health", (req, res) => {
-    let hasApiKey = false;
-    try {
-      getGeminiClient();
-      hasApiKey = true;
-    } catch {
-      hasApiKey = false;
-    }
-    res.json({ status: "ok", hasApiKey });
-  });
+  const ai = getGeminiClient();
+  res.json({ status: "ok", hasApiKey: ai !== null });
+});
 
-  // Generate itinerary API route
-  app.post("/api/generate-itinerary", async (req, res) => {
-    const {
-      destination,
-      departureLocation,
-      startDate,
-      numberOfTravellers,
-      durationDays,
-      travelers,
-      budgetRange,
-      currencyPreference,
-      interests,
-      constraints,
-      specialRequests
-    } = req.body;
+// Generate itinerary API route
+app.post("/api/generate-itinerary", async (req, res) => {
+  const reqBody = req.body || {};
+  const {
+    destination,
+    departureLocation,
+    startDate,
+    numberOfTravellers,
+    durationDays,
+    travelers,
+    budgetRange,
+    currencyPreference,
+    interests,
+    constraints,
+    specialRequests
+  } = reqBody;
 
-    if (!destination || !durationDays) {
-      return res.status(400).json({ error: "Destination and duration are required." });
-    }
+  if (!destination || !durationDays) {
+    return res.status(400).json({ error: "Destination and duration are required." });
+  }
 
-    const preferredCurrency = currencyPreference || 'USD';
+  const preferredCurrency = currencyPreference || 'USD';
 
-    const prompt = `Create a highly personalized, complete, day-by-day travel itinerary for a trip to "${destination}" for ${durationDays} days.
-    
+  // Instant fallback if Gemini API key is missing or unconfigured
+  const ai = getGeminiClient();
+  if (!ai) {
+    console.log("GEMINI_API_KEY not configured. Delivering instant structured fallback itinerary.");
+    const fallbackData = buildFallbackItinerary(reqBody);
+    return res.json(fallbackData);
+  }
+
+  const prompt = `Create a highly personalized, complete, day-by-day travel itinerary for a trip to "${destination}" for ${durationDays} days.
+  
 Travel parameters:
 - Departing From: ${departureLocation || 'Not specified'}
 - Start Date: ${startDate || 'Not specified'}
@@ -313,136 +332,162 @@ CRITICAL CURRENCY INSTRUCTION: All cost amounts (totalEstimatedCost and individu
 Please return a detailed plan with estimated costs strictly in ${preferredCurrency}. Include a packing list and required travel documents checklist tailored to the destination and traveler requirements. Include 3-5 high-quality alternative suggestions (activities/meals).
 Also include 4-6 local destination emergency contacts for "${destination}" (Police, Ambulance, Tourist Helpline, Fire, General Emergency, Embassy/Consulate).`;
 
-    try {
-      const response = await generateContentWithRetry({
-        contents: prompt,
-        config: {
-          systemInstruction: "You are an expert, friendly travel agent and local guide. Your job is to create highly accurate, realistic, geographically optimized travel plans. Ensure estimated costs and time durations are highly realistic. Avoid generic advice, provide specific venue names and detailed descriptions. You must output strictly formatted valid JSON matching the specified schema.",
-          responseMimeType: "application/json",
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              tripName: { type: Type.STRING },
-              destination: { type: Type.STRING },
-              departureLocation: { type: Type.STRING },
-              startDate: { type: Type.STRING },
-              numberOfTravellers: { type: Type.INTEGER },
-              currencyPreference: { type: Type.STRING },
-              durationDays: { type: Type.INTEGER },
-              budgetSummary: { type: Type.STRING },
-              totalEstimatedCost: { type: Type.NUMBER },
-              currency: { type: Type.STRING, description: `Currency code, e.g. ${preferredCurrency}` },
-              packingList: {
-                type: Type.ARRAY,
-                items: { type: Type.STRING }
-              },
-              documentChecklist: {
-                type: Type.ARRAY,
-                items: { type: Type.STRING }
-              },
-              emergencyContacts: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    title: { type: Type.STRING },
-                    number: { type: Type.STRING },
-                    category: { type: Type.STRING, description: "Police, Ambulance, Fire, Tourist Helpline, General, or Embassy" },
-                    description: { type: Type.STRING }
-                  },
-                  required: ["title", "number", "category"]
-                }
-              },
-              itinerary: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    dayNumber: { type: Type.INTEGER },
-                    theme: { type: Type.STRING },
-                    description: { type: Type.STRING },
-                    items: {
-                      type: Type.ARRAY,
-                      items: {
-                        type: Type.OBJECT,
-                        properties: {
-                          timeBlock: { type: Type.STRING, description: "e.g. Morning, Afternoon, Evening" },
-                          activityName: { type: Type.STRING },
-                          locationName: { type: Type.STRING },
-                          estimatedCost: { type: Type.NUMBER, description: `Estimated cost in ${preferredCurrency}` },
-                          estimatedDuration: { type: Type.STRING, description: "e.g. 2 hours" },
-                          description: { type: Type.STRING },
-                          bookingLinkPlaceholder: { type: Type.STRING }
-                        },
-                        required: ["timeBlock", "activityName", "locationName", "estimatedCost", "description"]
-                      }
-                    }
-                  },
-                  required: ["dayNumber", "theme", "description", "items"]
-                }
-              },
-              alternativeSuggestions: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    id: { type: Type.STRING, description: "unique identifier, e.g. alt-1" },
-                    itemType: { type: Type.STRING, description: "Activity or Restaurant" },
-                    activityName: { type: Type.STRING },
-                    locationName: { type: Type.STRING },
-                    description: { type: Type.STRING },
-                    estimatedCost: { type: Type.NUMBER }
-                  },
-                  required: ["id", "itemType", "activityName", "locationName", "description", "estimatedCost"]
-                }
+  try {
+    const response = await generateContentWithTimeout({
+      contents: prompt,
+      config: {
+        systemInstruction: "You are an expert, friendly travel agent and local guide. Your job is to create highly accurate, realistic, geographically optimized travel plans. Ensure estimated costs and time durations are highly realistic. Avoid generic advice, provide specific venue names and detailed descriptions. You must output strictly formatted valid JSON matching the specified schema.",
+        responseMimeType: "application/json",
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            tripName: { type: Type.STRING },
+            destination: { type: Type.STRING },
+            departureLocation: { type: Type.STRING },
+            startDate: { type: Type.STRING },
+            numberOfTravellers: { type: Type.INTEGER },
+            currencyPreference: { type: Type.STRING },
+            durationDays: { type: Type.INTEGER },
+            budgetSummary: { type: Type.STRING },
+            totalEstimatedCost: { type: Type.NUMBER },
+            currency: { type: Type.STRING, description: `Currency code, e.g. ${preferredCurrency}` },
+            packingList: {
+              type: Type.ARRAY,
+              items: { type: Type.STRING }
+            },
+            documentChecklist: {
+              type: Type.ARRAY,
+              items: { type: Type.STRING }
+            },
+            emergencyContacts: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  title: { type: Type.STRING },
+                  number: { type: Type.STRING },
+                  category: { type: Type.STRING, description: "Police, Ambulance, Fire, Tourist Helpline, General, or Embassy" },
+                  description: { type: Type.STRING }
+                },
+                required: ["title", "number", "category"]
               }
             },
-            required: ["tripName", "destination", "durationDays", "budgetSummary", "totalEstimatedCost", "currency", "packingList", "documentChecklist", "itinerary", "alternativeSuggestions"]
-          }
+            itinerary: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  dayNumber: { type: Type.INTEGER },
+                  theme: { type: Type.STRING },
+                  description: { type: Type.STRING },
+                  items: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        timeBlock: { type: Type.STRING, description: "e.g. Morning, Afternoon, Evening" },
+                        activityName: { type: Type.STRING },
+                        locationName: { type: Type.STRING },
+                        estimatedCost: { type: Type.NUMBER, description: `Estimated cost in ${preferredCurrency}` },
+                        estimatedDuration: { type: Type.STRING, description: "e.g. 2 hours" },
+                        description: { type: Type.STRING },
+                        bookingLinkPlaceholder: { type: Type.STRING }
+                      },
+                      required: ["timeBlock", "activityName", "locationName", "estimatedCost", "description"]
+                    }
+                  }
+                },
+                required: ["dayNumber", "theme", "description", "items"]
+              }
+            },
+            alternativeSuggestions: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  id: { type: Type.STRING, description: "unique identifier, e.g. alt-1" },
+                  itemType: { type: Type.STRING, description: "Activity or Restaurant" },
+                  activityName: { type: Type.STRING },
+                  locationName: { type: Type.STRING },
+                  description: { type: Type.STRING },
+                  estimatedCost: { type: Type.NUMBER }
+                },
+                required: ["id", "itemType", "activityName", "locationName", "description", "estimatedCost"]
+              }
+            }
+          },
+          required: ["tripName", "destination", "durationDays", "budgetSummary", "totalEstimatedCost", "currency", "packingList", "documentChecklist", "itinerary", "alternativeSuggestions"]
         }
-      });
-
-      const responseText = response.text;
-      if (!responseText) {
-        throw new Error("No response text received from Gemini.");
       }
+    }, 7000);
 
-      const parsedJSON = cleanAndParseJSON(responseText);
-      res.json(parsedJSON);
-    } catch (err: any) {
-      console.warn("Gemini Generation failed or unconfigured, returning fallback structured itinerary:", err?.message || err);
-      try {
-        const fallbackData = buildFallbackItinerary(req.body);
-        return res.json(fallbackData);
-      } catch (fallbackErr) {
-        console.error("Fallback generation error:", fallbackErr);
-        res.status(500).json({ error: formatErrorMessage(err) });
-      }
-    }
-  });
-
-  // Custom route for in-trip support chat (chat assistant)
-  app.post("/api/chat-assistant", async (req, res) => {
-    const { messages, currentItineraryContext } = req.body;
-    if (!messages || !Array.isArray(messages)) {
-      return res.status(400).json({ error: "Messages array is required." });
+    const responseText = response?.text;
+    if (!responseText) {
+      throw new Error("No response text received from Gemini.");
     }
 
+    const parsedJSON = cleanAndParseJSON(responseText);
+    return res.json(parsedJSON);
+  } catch (err: any) {
+    console.warn("Gemini generation failed or timed out. Returning fallback structured itinerary:", err?.message || err);
     try {
-      const contents = messages.map(m => ({
-        role: m.role === 'user' ? 'user' : 'model',
-        parts: [{ text: m.content }]
-      }));
+      const fallbackData = buildFallbackItinerary(reqBody);
+      return res.json(fallbackData);
+    } catch (fallbackErr) {
+      console.error("Fallback generation error:", fallbackErr);
+      return res.status(500).json({ error: formatErrorMessage(err) });
+    }
+  }
+});
 
-      // Add a system instruction or context part if itinerary context is provided
-      const systemPrompt = `You are a helpful, real-time local travel companion. The user is currently on their trip to ${currentItineraryContext?.destination || 'their destination'}. 
+// Custom route for in-trip support chat (chat assistant)
+app.post("/api/chat-assistant", async (req, res) => {
+  const reqBody = req.body || {};
+  const { messages, currentItineraryContext } = reqBody;
+  if (!messages || !Array.isArray(messages)) {
+    return res.status(400).json({ error: "Messages array is required." });
+  }
+
+  const dest = currentItineraryContext?.destination || "your destination";
+  const lastUserMsg = messages[messages.length - 1]?.content || "";
+
+  let defaultFallbackReply = `Here are some quick tips for your trip to ${dest}:\n\n` +
+    `• **Transportation:** Local taxis and rideshares are easily accessible near major hubs in ${dest}.\n` +
+    `• **Dining:** Try authentic local restaurants in the city center for fresh regional flavors.\n` +
+    `• **Emergency:** Dial 112 / 100 for immediate assistance in ${dest}.\n` +
+    `• **Currency & Payments:** Carry a mix of local currency cards and cash for small local vendors.`;
+
+  if (lastUserMsg.toLowerCase().includes("language") || lastUserMsg.toLowerCase().includes("phrase") || lastUserMsg.toLowerCase().includes("speak") || lastUserMsg.toLowerCase().includes("basics")) {
+    defaultFallbackReply = `Here are essential everyday phrases for ${dest}:\n\n` +
+      `• Hello - Hello / Local Greeting\n` +
+      `• Thank You - Thank You / Local Phrase\n` +
+      `• How Much Is This? - How Much?\n` +
+      `• Excuse Me - Excuse Me\n` +
+      `• Where is...? - Where is...?\n` +
+      `• Help / Emergency - Emergency Help\n` +
+      `• Yes - Yes\n` +
+      `• No - No`;
+  }
+
+  const ai = getGeminiClient();
+  if (!ai) {
+    return res.json({ message: defaultFallbackReply });
+  }
+
+  try {
+    const contents = messages.map(m => ({
+      role: m.role === 'user' ? 'user' : 'model',
+      parts: [{ text: m.content }]
+    }));
+
+    const systemPrompt = `You are a helpful, real-time local travel companion. The user is currently on their trip to ${dest}. 
 Here is their current trip context: ${JSON.stringify(currentItineraryContext || {})}.
 Answer questions about local transportation, restaurants, weather alternatives, translation, emergency contacts, or changes. 
 Keep your answers brief, actionable, and friendly for a beginner traveler. 
 
 CRITICAL INSTRUCTION FOR LOCAL LANGUAGE / BASICS:
-If the user asks "Want to Know Local Language Basics ?" or asks for local language/phrases/basics for ${currentItineraryContext?.destination || 'the destination'}:
-Provide a clean, bulleted list of 6-10 essential everyday phrases in the primary local language of ${currentItineraryContext?.destination || 'the destination'}.
+If the user asks "Want to Know Local Language Basics ?" or asks for local language/phrases/basics for ${dest}:
+Provide a clean, bulleted list of 6-10 essential everyday phrases in the primary local language of ${dest}.
 Format EVERY item strictly as:
 • [English Phrase] - [Local Translation]
 
@@ -458,56 +503,35 @@ Examples:
 
 Keep it directly formatted, clean, and concise without long conversational paragraphs!`;
 
-      const response = await generateContentWithRetry({
-        contents: contents,
-        config: {
-          systemInstruction: systemPrompt
-        }
-      });
-
-      res.json({ message: response.text });
-    } catch (err: any) {
-      console.warn("Chat Assistant Gemini call failed, returning smart local guide fallback:", err?.message || err);
-      const dest = currentItineraryContext?.destination || "your destination";
-      const lastUserMsg = messages[messages.length - 1]?.content || "";
-
-      let fallbackReply = `Here are some quick tips for your trip to ${dest}:\n\n` +
-        `• **Transportation:** Local taxis and rideshares are easily accessible near major hubs in ${dest}.\n` +
-        `• **Dining:** Try authentic local restaurants in the city center for fresh regional flavors.\n` +
-        `• **Emergency:** Dial 112 / 100 for immediate assistance in ${dest}.\n` +
-        `• **Currency & Payments:** Carry a mix of local currency cards and cash for small local vendors.`;
-
-      if (lastUserMsg.toLowerCase().includes("language") || lastUserMsg.toLowerCase().includes("phrase") || lastUserMsg.toLowerCase().includes("speak") || lastUserMsg.toLowerCase().includes("basics")) {
-        fallbackReply = `Here are essential everyday phrases for ${dest}:\n\n` +
-          `• Hello - Hello / Local Greeting\n` +
-          `• Thank You - Thank You / Local Phrase\n` +
-          `• How Much Is This? - How Much?\n` +
-          `• Excuse Me - Excuse Me\n` +
-          `• Where is...? - Where is...?\n` +
-          `• Help / Emergency - Emergency Help\n` +
-          `• Yes - Yes\n` +
-          `• No - No`;
+    const response = await generateContentWithTimeout({
+      contents: contents,
+      config: {
+        systemInstruction: systemPrompt
       }
+    }, 7000);
 
-      return res.json({ message: fallbackReply });
-    }
-  });
+    return res.json({ message: response.text });
+  } catch (err: any) {
+    console.warn("Chat Assistant Gemini call failed or timed out, returning fallback:", err?.message || err);
+    return res.json({ message: defaultFallbackReply });
+  }
+});
 
-  // Catch-all 404 handler specifically for /api routes so they never return HTML
-  app.all("/api/*", (req, res) => {
-    res.status(404).json({ error: `API endpoint '${req.originalUrl}' not found.` });
-  });
+// Catch-all 404 handler specifically for /api routes so they never return HTML
+app.all("/api/*", (req, res) => {
+  res.status(404).json({ error: `API endpoint '${req.originalUrl}' not found.` });
+});
 
-  // Global error handler for /api routes to guarantee JSON error output
-  app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
-    if (req.path.startsWith("/api")) {
-      console.error("API Route Error:", err);
-      return res.status(err.status || 500).json({
-        error: formatErrorMessage(err)
-      });
-    }
-    next(err);
-  });
+// Global error handler for /api routes to guarantee JSON error output
+app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
+  if (req.path.startsWith("/api")) {
+    console.error("API Route Error:", err);
+    return res.status(err.status || 500).json({
+      error: formatErrorMessage(err)
+    });
+  }
+  next(err);
+});
 
 export default app;
 
@@ -516,6 +540,7 @@ async function startServer() {
 
   // Serve static assets / handle Vite
   if (process.env.NODE_ENV !== "production") {
+    const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: "spa",
