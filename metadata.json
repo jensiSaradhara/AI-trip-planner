@@ -1,0 +1,6 @@
+{
+  "name": "AI Travel Planner",
+  "description": "An interactive travel planner that helps users design, edit, and manage personalized travel itineraries, track budgets, and compile packing lists.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
